@@ -1,6 +1,7 @@
 import os, sys, time, json, ctypes, struct, gc, types, subprocess, argparse
 from pathlib import Path
-sys.path.insert(0, "/workspace/minicpmo55_950dt")
+if __name__ == "__main__":
+    sys.path.insert(0, "/workspace/minicpmo55_950dt")
 
 import torch
 import torch.nn as nn
@@ -14,7 +15,7 @@ from safetensors.torch import load_file
 from t2w_loader import load_flow_model, load_hift_model
 
 MODEL_DIR   = "/workspace/wyh/models/MiniCPM-o-5_5"
-VOCODER_DIR = Path(MODEL_DIR) / "assets" / "token2wav_causal_vocoder"
+KERNEL_DIR = Path("/workspace/minicpmo55_950dt/cce")
 
 def get_npu_temp(dev_id=0):
     try:
@@ -42,28 +43,28 @@ class CubeHiF8Linear(nn.Module):
         return out.view(*sh, self.out_features)
 
 class OmniEngine950DT:
-    def __init__(self, dev_id=0, b_max=144):
+    def __init__(self, dev_id=0, b_max=144, *, model_dir=MODEL_DIR, kernel_dir=KERNEL_DIR, max_seq=256):
         self.dev_id = dev_id
         self.B_MAX = b_max
-        self.MAX_SEQ = 256
+        self.MAX_SEQ = max_seq
         torch.npu.set_device(dev_id)
         self.device = torch.device(f"npu:{dev_id}")
         dev = self.device
 
-        pkg = types.ModuleType("minicpmo_local"); pkg.__path__ = [MODEL_DIR]; sys.modules["minicpmo_local"] = pkg
+        pkg = types.ModuleType("minicpmo_local"); pkg.__path__ = [str(model_dir)]; sys.modules["minicpmo_local"] = pkg
         from minicpmo_local.configuration_minicpmo import MiniCPMOConfig
         from minicpmo_local.modeling_minicpmo import MiniCPMO
 
         t0 = time.perf_counter()
-        cfg = MiniCPMOConfig.from_pretrained(MODEL_DIR)
+        cfg = MiniCPMOConfig.from_pretrained(str(model_dir))
         cfg.init_vision = True; cfg.init_audio = True; cfg.init_tts = True
         cfg._attn_implementation = "sdpa"
         with torch.device("meta"):
             model = MiniCPMO(cfg)
-        index = json.load(open(os.path.join(MODEL_DIR, "model.safetensors.index.json")))["weight_map"]
+        index = json.loads((Path(model_dir) / "model.safetensors.index.json").read_text())["weight_map"]
         sd = {}
         for sh in sorted(set(index.values())):
-            for k, v in load_file(os.path.join(MODEL_DIR, sh), device="cpu").items():
+            for k, v in load_file(os.path.join(model_dir, sh), device="cpu").items():
                 sd[k] = v.to(device=dev, dtype=torch.bfloat16 if v.is_floating_point() else v.dtype)
         model.load_state_dict(sd, strict=False, assign=True)
         for name, buf in list(model.named_buffers()):
@@ -110,6 +111,28 @@ class OmniEngine950DT:
                 m = getattr(parent, attr)
                 setattr(parent, attr, CubeHiF8Linear(m.weight, m.bias))
 
+        self._init_omok(dev, max(b_max, 64), Path(kernel_dir))
+
+        # Stage 4: sglang-omni Streaming Prompt-Cached Flow + HiFT
+        vocoder = Path(model_dir) / "assets" / "token2wav_causal_vocoder"
+        self.flow = load_flow_model(vocoder, device=dev, dtype=torch.bfloat16)
+        self.hift = load_hift_model(vocoder, device=dev)
+        for m in self.flow.decoder.estimator.modules():
+            if hasattr(m, "enable_fused_qkv"): m.enable_fused_qkv()
+        with torch.inference_mode():
+            torch.manual_seed(99)
+            pt28 = torch.randint(0, 6561, (1, 28), dtype=torch.long, device=dev)
+            pm50 = torch.randn(1, 50, 80, dtype=torch.bfloat16, device=dev)
+            self.spk_base = torch.randn(1, 192, dtype=torch.bfloat16, device=dev)
+            self.base_cache_10 = self.flow.setup_cache(pt28, pm50, self.spk_base, n_timesteps=10)
+            self.base_cache_5  = self.flow.setup_cache(pt28, pm50, self.spk_base, n_timesteps=5)
+        torch.npu.synchronize()
+        self.steady_hbm_gb = torch.npu.memory_allocated() / (1024**3)
+        print(f"[NPU{dev_id}] Ready in {time.perf_counter()-t0:.1f}s | HBM={self.steady_hbm_gb:.2f} GB / 96.0 GB | Temp={get_npu_temp(dev_id)} C", flush=True)
+
+    def _init_omok(self, dev, b_max, kernel_dir):
+        # Scratch rows must satisfy Cube padding. State strides instead use
+        # B_MAX, so a long-running single stream need not allocate 64 KV slots.
         # Stage 2: Single-Copy Native Cube HiF8 Thinker 40L (32-AIC BM=64 OMOK + CGDR)
         def to_hif8(t): return torch_npu.npu_dtype_cast(t.detach().contiguous(), torch_npu.hifloat8).contiguous()
         self.think_keep = []; self.think_meta = []; desc_bytes = bytearray()
@@ -185,10 +208,10 @@ class OmniEngine950DT:
         emb_r = torch.cat([torch.outer(torch.arange(self.MAX_SEQ, dtype=torch.float32, device=dev), inv_f)]*2, dim=-1)
         self.cos_table, self.sin_table = emb_r.cos().contiguous(), emb_r.sin().contiguous()
 
-        self.conv_states = torch.zeros(30, b_max, 4, 8192, dtype=torch.float32, device=dev)
-        self.rec_states  = torch.zeros(30, b_max, 32, 128, 128, dtype=torch.float32, device=dev)
-        self.K_cache     = torch.zeros(10, b_max, 2, self.MAX_SEQ, 256, dtype=torch.bfloat16, device=dev)
-        self.V_cache     = torch.zeros(10, b_max, 2, self.MAX_SEQ, 256, dtype=torch.bfloat16, device=dev)
+        self.conv_states = torch.zeros(30, self.B_MAX, 4, 8192, dtype=torch.float32, device=dev)
+        self.rec_states  = torch.zeros(30, self.B_MAX, 32, 128, 128, dtype=torch.float32, device=dev)
+        self.K_cache     = torch.zeros(10, self.B_MAX, 2, self.MAX_SEQ, 256, dtype=torch.bfloat16, device=dev)
+        self.V_cache     = torch.zeros(10, self.B_MAX, 2, self.MAX_SEQ, 256, dtype=torch.bfloat16, device=dev)
         self.cgdr_s_buf  = torch.zeros(b_max, 32, 128, 128, dtype=torch.bfloat16, device=dev)
 
         self.ws_hidden      = torch.zeros(b_max, 2048, dtype=torch.bfloat16, device=dev)
@@ -217,7 +240,7 @@ class OmniEngine950DT:
         self.sc_e_2048 = torch.ones(256, 2048, dtype=torch.float32, device=dev)
         self.pt_max    = torch.ones(b_max * 88 * 8, dtype=torch.float32, device=dev)
 
-        self.lib_think = ctypes.CDLL("/workspace/minicpmo55_950dt/cce/libomok_thinker_40l_hif8_950dt.so")
+        self.lib_think = ctypes.CDLL(str(kernel_dir / "libomok_thinker_40l_hif8_950dt.so"))
         self.lib_think.launch_omok_thinker_40l_hif8_950dt.argtypes = [ctypes.c_void_p]*29 + [ctypes.c_int32]*5 + [ctypes.c_void_p]
         self.lib_think.launch_omok_thinker_40l_hif8_950dt.restype = ctypes.c_int
 
@@ -244,8 +267,8 @@ class OmniEngine950DT:
         t_inv = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=dev) / 64.0))
         t_er = torch.cat([torch.outer(torch.arange(self.MAX_SEQ, dtype=torch.float32, device=dev), t_inv)]*2, dim=-1)
         self.t_cos, self.t_sin = t_er.cos().contiguous(), t_er.sin().contiguous()
-        self.t_K_cache = torch.zeros(T_L, b_max, 12, self.MAX_SEQ, 64, dtype=torch.bfloat16, device=dev)
-        self.t_V_cache = torch.zeros(T_L, b_max, 12, self.MAX_SEQ, 64, dtype=torch.bfloat16, device=dev)
+        self.t_K_cache = torch.zeros(T_L, self.B_MAX, 12, self.MAX_SEQ, 64, dtype=torch.bfloat16, device=dev)
+        self.t_V_cache = torch.zeros(T_L, self.B_MAX, 12, self.MAX_SEQ, 64, dtype=torch.bfloat16, device=dev)
         self.t_ws_h    = torch.zeros(b_max, T_H, dtype=torch.bfloat16, device=dev)
         self.t_ws_xn   = torch.zeros(b_max, T_H, dtype=torch.bfloat16, device=dev)
         self.t_ws_qkv  = torch.zeros(b_max, 2304, dtype=torch.float32, device=dev)
@@ -256,25 +279,9 @@ class OmniEngine950DT:
         self.t_ws_dn   = torch.zeros(b_max, T_H, dtype=torch.float32, device=dev)
         self.t_logits  = torch.zeros(b_max, T_VPAD, dtype=torch.float32, device=dev)
         self.t_tokens  = torch.zeros(b_max, 25, dtype=torch.int32, device=dev)
-        self.lib_talk = ctypes.CDLL("/workspace/minicpmo55_950dt/cce/libomok_talker_20l_950dt.so")
+        self.lib_talk = ctypes.CDLL(str(kernel_dir / "libomok_talker_20l_950dt.so"))
         self.lib_talk.launch_omok_talker_20l_950dt.argtypes = [ctypes.c_void_p]*23 + [ctypes.c_int32]*7 + [ctypes.c_void_p]
         self.lib_talk.launch_omok_talker_20l_950dt.restype = ctypes.c_int
-
-        # Stage 4: sglang-omni Streaming Prompt-Cached Flow + HiFT
-        self.flow = load_flow_model(VOCODER_DIR, device=dev, dtype=torch.bfloat16)
-        self.hift = load_hift_model(VOCODER_DIR, device=dev)
-        for m in self.flow.decoder.estimator.modules():
-            if hasattr(m, "enable_fused_qkv"): m.enable_fused_qkv()
-        with torch.inference_mode():
-            torch.manual_seed(99)
-            pt28 = torch.randint(0, 6561, (1, 28), dtype=torch.long, device=dev)
-            pm50 = torch.randn(1, 50, 80, dtype=torch.bfloat16, device=dev)
-            self.spk_base = torch.randn(1, 192, dtype=torch.bfloat16, device=dev)
-            self.base_cache_10 = self.flow.setup_cache(pt28, pm50, self.spk_base, n_timesteps=10)
-            self.base_cache_5  = self.flow.setup_cache(pt28, pm50, self.spk_base, n_timesteps=5)
-        torch.npu.synchronize()
-        self.steady_hbm_gb = torch.npu.memory_allocated() / (1024**3)
-        print(f"[NPU{dev_id}] Ready in {time.perf_counter()-t0:.1f}s | HBM={self.steady_hbm_gb:.2f} GB / 96.0 GB | Temp={get_npu_temp(dev_id)} C", flush=True)
 
     @staticmethod
     def clone_cache(c): return {k: v.clone() for k, v in c.items()}
@@ -322,13 +329,18 @@ class OmniEngine950DT:
         sin_t = self.sin_table[start_pos:start_pos+T][None, None, :, :]
         asl = torch.full((B,), T, dtype=torch.int32, device=self.device)
         s_in = self.cgdr_s_buf[:B]
+        mask = torch.ones((T, start_pos + T), device=h.device, dtype=torch.bool).tril(start_pos) if start_pos else None
         for meta in self.think_meta:
             x = torch_npu.npu_rms_norm(h, meta["norm_in_b"], epsilon=1e-6)[0]
             proj = self._hif8_mm(x, meta["W_in_t"])
             if not meta["is_fa"]:
                 qkv = proj[..., :8192].transpose(1, 2)
                 z = proj[..., 8192:12288]; a = proj[..., 12288:12320]; b = proj[..., 12320:12352]
-                cs_pad = F.pad(qkv, (3, 0))
+                if start_pos:
+                    history = self.conv_states[meta["sub_idx"], :B, 1:].transpose(1, 2)
+                    cs_pad = torch.cat((history.to(qkv.dtype), qkv), dim=-1)
+                else:
+                    cs_pad = F.pad(qkv, (3, 0))
                 self.conv_states[meta["sub_idx"], :B].copy_(cs_pad[:, :, -4:].transpose(1, 2).float())
                 qkv_conv = F.silu(F.conv1d(cs_pad, meta["conv_w_pf"], groups=8192)).transpose(1, 2).contiguous()
                 q = F.normalize(qkv_conv[..., :2048].reshape(B*T, 16, 128).float(), dim=-1, eps=1e-6).to(torch.bfloat16)
@@ -336,7 +348,10 @@ class OmniEngine950DT:
                 v = qkv_conv[..., 4096:].reshape(B*T, 32, 128).contiguous()
                 g = (meta["A_neg_exp"][None, None, :] * F.softplus(a.float() + meta["dt_bias"][None, None, :])).reshape(B*T, 32).contiguous()
                 beta = torch.sigmoid(b.float()).to(torch.bfloat16).reshape(B*T, 32).contiguous()
-                s_in.zero_()
+                if start_pos:
+                    s_in.copy_(self.rec_states[meta["sub_idx"], :B].transpose(-1, -2))
+                else:
+                    s_in.zero_()
                 ao, S_new = torch_npu.npu_chunk_gated_delta_rule(q, k, v, beta=beta, initial_state=s_in, actual_seq_lengths=asl, scale=128.0**-0.5, g=g)
                 self.rec_states[meta["sub_idx"], :B].copy_(S_new.transpose(-1, -2))
                 ao_norm = torch_npu.npu_rms_norm(ao.view(B, T, 32, 128), meta["gdn_norm_b"], epsilon=1e-6)[0]
@@ -352,7 +367,11 @@ class OmniEngine950DT:
                 q = apply_r(q); k = apply_r(k)
                 self.K_cache[meta["sub_idx"], :B, :, start_pos:start_pos+T, :].copy_(k)
                 self.V_cache[meta["sub_idx"], :B, :, start_pos:start_pos+T, :].copy_(v)
-                ao = F.scaled_dot_product_attention(q, k.repeat_interleave(8, dim=1), v.repeat_interleave(8, dim=1), is_causal=True, scale=256.0**-0.5)
+                if start_pos:
+                    k = self.K_cache[meta["sub_idx"], :B, :, :start_pos+T]
+                    v = self.V_cache[meta["sub_idx"], :B, :, :start_pos+T]
+                ao = F.scaled_dot_product_attention(q, k.repeat_interleave(8, dim=1), v.repeat_interleave(8, dim=1),
+                                                    attn_mask=mask, is_causal=not start_pos, scale=256.0**-0.5)
                 delta = self._hif8_mm(ao.transpose(1, 2).reshape(B, T, 4096) * torch.sigmoid(gate.reshape(B, T, 4096)), meta["W_out_t"])
             h = h + delta
             x2 = torch_npu.npu_rms_norm(h, meta["norm_post_b"], epsilon=1e-6)[0]
@@ -374,9 +393,10 @@ class OmniEngine950DT:
             B, self.B_MAX, self.MAX_SEQ, cur_pos, 40, torch.npu.current_stream().npu_stream)
         return self.ws_final_bf16[:B]
 
-    def run_talker_prefill(self, emb_10):
+    def run_talker_prefill(self, emb_10, start=0):
         B, T, _ = emb_10.shape; h = emb_10
-        cs = self.t_cos[:T][None, None, :, :]; sn = self.t_sin[:T][None, None, :, :]
+        mask = torch.ones((T, start + T), device=h.device, dtype=torch.bool).tril(start) if start else None
+        cs = self.t_cos[start:start+T][None, None, :, :]; sn = self.t_sin[start:start+T][None, None, :, :]
         for l in range(20):
             xf = h.float()
             x = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6) * self.t_norm_in[l]).to(torch.bfloat16)
@@ -386,8 +406,11 @@ class OmniEngine950DT:
             v = qkv[..., 1536:].view(B, T, 12, 64).transpose(1, 2)
             q = torch.cat([q[..., :32]*cs[..., :32] - q[..., 32:]*sn[..., :32], q[..., 32:]*cs[..., 32:] + q[..., :32]*sn[..., 32:]], dim=-1).to(torch.bfloat16)
             k = torch.cat([k[..., :32]*cs[..., :32] - k[..., 32:]*sn[..., :32], k[..., 32:]*cs[..., 32:] + k[..., :32]*sn[..., 32:]], dim=-1).to(torch.bfloat16)
-            self.t_K_cache[l, :B, :, :T, :].copy_(k); self.t_V_cache[l, :B, :, :T, :].copy_(v)
-            ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=64.0**-0.5)
+            self.t_K_cache[l, :B, :, start:start+T, :].copy_(k); self.t_V_cache[l, :B, :, start:start+T, :].copy_(v)
+            if start:
+                k = self.t_K_cache[l, :B, :, :start+T]
+                v = self.t_V_cache[l, :B, :, :start+T]
+            ao = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=not start, scale=64.0**-0.5)
             h = h + F.linear(ao.transpose(1, 2).reshape(B, T, 768), self.t_W_o_all[l])
             xf = h.float()
             x2 = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6) * self.t_norm_post[l]).to(torch.bfloat16)
@@ -431,21 +454,21 @@ class OmniEngine950DT:
             torch.zeros(B, 3, dtype=torch.long, device=dev),
         )
 
-    def run_full_cycle(self, inp, caches_b, n_steps):
+    def run_full_cycle(self, inp, caches_b, n_steps, *, thinker_start=0, talker_start=0, return_hidden=False):
         pix, tgt, mel_in, pf_emb, talk_pf_emb, talk_init_e, spk, pad3 = inp
         B = mel_in.shape[0]
         _ = self.run_perception(pix, tgt, mel_in)
-        h = self.run_thinker_prefill(pf_emb, start_pos=0)
+        h = self.run_thinker_prefill(pf_emb, start_pos=thinker_start)
         tok = self.llm.lm_head(h[:, -1, :]).argmax(dim=-1)
         for step in range(10):
-            hn = self.run_thinker_omok_step(self.llm.model.embed_tokens(tok), cur_pos=88 + step)
+            hn = self.run_thinker_omok_step(self.llm.model.embed_tokens(tok), cur_pos=thinker_start + 88 + step)
             tok = self.llm.lm_head(hn).argmax(dim=-1)
-        _ = self.run_talker_prefill(talk_pf_emb)
-        t25 = self.run_talker_omok_25(talk_init_e, start_pos=10, num_steps=25)
+        _ = self.run_talker_prefill(talk_pf_emb, start=talker_start)
+        t25 = self.run_talker_omok_25(talk_init_e, start_pos=talker_start + 10, num_steps=25)
         c28 = torch.cat([t25.long().clamp(0, 6560), pad3], dim=1)
         mel_b = self.run_flow_l2_safe([c28[i:i+1] for i in range(B)], spk, caches_b, n_steps)
         wav, _ = self.hift(mel_b)
-        return wav
+        return (wav, hn) if return_hidden else wav
 
 def run_1card():
     eng = OmniEngine950DT(dev_id=0, b_max=144)
